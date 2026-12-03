@@ -136,10 +136,8 @@ function parseEvents(html, regionName) {
     if (!dm) continue;
     const date = dm[1] + "-" + dm[2] + "-" + dm[3];
 
-    const tds = [];
-    const tdRe = /<td[^>]*>([\s\S]*?)<\/td>/gi;
-    let tm;
-    while ((tm = tdRe.exec(rowHTML)) !== null) tds.push(tm[1]);
+    // 19hz leaves some cells unclosed (no </td>), so split on the opening <td> tags
+    const tds = rowHTML.split(/<td[^>]*>/i).slice(1).map((x) => x.replace(/<\/td>/gi, ""));
     if (tds.length < 3) continue;
 
     // Cell 0: when
