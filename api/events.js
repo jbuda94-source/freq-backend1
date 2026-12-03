@@ -67,39 +67,63 @@ function safeUrl(u) {
 
 const MONTHS = { jan:0,feb:1,mar:2,apr:3,may:4,jun:5,jul:6,aug:7,sep:8,oct:9,nov:10,dec:11 };
 
-// "Fri: Dec 5 (5pm) to Sun: Dec 7 (11pm)"  ->  end date "YYYY-MM-DD" or ""
-function parseEndDate(timeCell, startISO) {
-  const parts = timeCell.split(/\s+to\s+/i);
-  if (parts.length < 2) return "";
-  const m = parts[1].match(/([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})/);
-  if (!m) return "";
-  const mon = MONTHS[m[1].toLowerCase()];
-  if (mon === undefined) return "";
+// Real 19hz multi-day formats:
+//   "Fri: Dec 11-Sun: Dec 13 (Fri: 3pm-Sun: 10pm)"   (also tolerates "... to ...")
+// Returns { endDate, startTime, endTime, label, time }
+function parseWhen(when, startISO) {
+  const out = { endDate: "", startTime: "", endTime: "", label: when, time: "" };
+  const pm = when.match(/\(([^)]*)\)\s*$/);
+  const inner = pm ? pm[1] : "";
+  const head = pm ? when.slice(0, pm.index).trim() : when;
   const [sy, sm, sd] = startISO.split("-").map(Number);
-  let year = sy;
-  if (mon < sm - 1 || (mon === sm - 1 && +m[2] < sd)) year += 1;
-  const iso = year + "-" + String(mon + 1).padStart(2, "0") + "-" + String(+m[2]).padStart(2, "0");
-  return iso > startISO ? iso : "";
+
+  // end date from the part before the parentheses
+  const em = head.match(/(?:-|\s+to\s+)\s*[A-Za-z]{3,}\.?:?\s+([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:,\s*(\d{4}))?\s*$/i);
+  if (em && MONTHS[em[1].toLowerCase()] !== undefined) {
+    const mon = MONTHS[em[1].toLowerCase()];
+    let year = em[3] ? +em[3] : sy;
+    if (!em[3] && (mon < sm - 1 || (mon === sm - 1 && +em[2] < sd))) year += 1;
+    const iso = year + "-" + String(mon + 1).padStart(2, "0") + "-" + String(+em[2]).padStart(2, "0");
+    if (iso > startISO) out.endDate = iso;
+  }
+
+  // times from inside the parentheses
+  const mm = inner.match(/^[A-Za-z]{3,}:\s*([^-]+?)\s*-\s*[A-Za-z]{3,}:\s*(.+)$/);
+  if (mm) { out.startTime = mm[1].trim(); out.endTime = mm[2].trim(); }
+  else {
+    const parts = inner.split("-");
+    out.startTime = (parts[0] || "").trim();
+    out.endTime = (parts[1] || "").trim();
+  }
+  out.time = mm ? out.startTime + " → " + out.endTime : inner;
+
+  if (out.endDate) {
+    const clean = (x) => x.replace(/:/g, "").replace(/\s+/g, " ").trim();
+    const [h1, h2] = head.split(/\s*(?:-|\s+to\s+)\s*(?=[A-Za-z]{3,}:?\s)/i);
+    out.label = clean(h1 || head) + (out.startTime ? " " + out.startTime : "") + "  →  " + clean(h2 || "") + (out.endTime ? " " + out.endTime : "");
+  }
+  return out;
 }
 
 const PRICE_RE = /^(\$|free|tba|sold|donation|pwyc|cover|rsvp|\d+\s*\$|€|£|ticket)/i;
-const AGE_RE = /\b(\d{2}\+|all ages|a\/a|18|21)\b/i;
+const AGE_RE = /^(1[6-9]\+|2[01]\+|all ages|a\/a)$/i;
 
 function looksLikePriceCell(s) {
   const t = s.trim();
   if (!t) return false;
   if (t.includes("|")) return true;
   if (PRICE_RE.test(t)) return true;
-  return /^\d+\+$/.test(t);
+  return /^\d+\+?$/.test(t);
 }
 
+const fixPrice = (p) => (/^\d+(\.\d+)?\+?$/.test(p) ? "$" + p : p);
 function splitPriceAge(s) {
   const i = s.indexOf("|");
   if (i === -1) {
-    if (AGE_RE.test(s) && !/\$/.test(s) && !/free/i.test(s)) return { price: "", age: s.trim() };
-    return { price: s.trim(), age: "" };
+    if (AGE_RE.test(s.trim())) return { price: "", age: s.trim() };
+    return { price: fixPrice(s.trim()), age: "" };
   }
-  return { price: s.slice(0, i).trim(), age: s.slice(i + 1).trim() };
+  return { price: fixPrice(s.slice(0, i).trim()), age: s.slice(i + 1).trim() };
 }
 
 function parseEvents(html, regionName) {
@@ -120,9 +144,8 @@ function parseEvents(html, regionName) {
 
     // Cell 0: when
     const when = text(tds[0].replace(/<div[^>]*class\s*=\s*['"]shrink['"][\s\S]*?<\/div>/i, ""));
-    const tmatch = when.match(/\(([^)]+)\)/);
-    const time = tmatch ? tmatch[1] : "";
-    const endDate = parseEndDate(when, date);
+    const w = parseWhen(when, date);
+    const { endDate, startTime, endTime, time } = w;
 
     // Cell 1: <a href>Title</a> @ Venue (City)
     const url = safeUrl(firstHref(tds[1]));
@@ -165,7 +188,7 @@ function parseEvents(html, regionName) {
 
     events.push({
       title, venue, city, tags, price, age, organizers,
-      time, when, date, endDate,
+      time, startTime, endTime, when, label: w.label, date, endDate,
       region: regionName, url: link,
     });
   }
