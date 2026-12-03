@@ -19,154 +19,239 @@ const REGIONS = [
   { name: "Iowa / Nebraska", url: "https://19hz.info/eventlisting_Iowa.php" },
 ];
 
-function fetchHTML(url) {
+function fetchHTML(url, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
-    https.get(url, { headers: { "User-Agent": "Mozilla/5.0" } }, (res) => {
+    const req = https.get(url, { headers: { "User-Agent": "Mozilla/5.0 (FREQ event app)" } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        return fetchHTML(new URL(res.headers.location, url).href, timeoutMs).then(resolve, reject);
+      }
+      if (res.statusCode !== 200) { res.resume(); return reject(new Error("HTTP " + res.statusCode)); }
       let data = "";
-      res.on("data", chunk => data += chunk);
+      res.setEncoding("utf8");
+      res.on("data", (c) => (data += c));
       res.on("end", () => resolve(data));
-    }).on("error", reject);
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout")));
+    req.on("error", reject);
   });
 }
 
-function stripTags(s) {
-  return (s || "")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&amp;/g, "&")
+function decodeEntities(s) {
+  return s
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(+n))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&nbsp;/g, " ")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&");
+}
+
+// Plain text out (entities decoded). The app escapes it again before showing it.
+function text(s) {
+  return decodeEntities((s || "").replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, " "))
     .replace(/\s+/g, " ")
     .trim();
 }
 
 function firstHref(s) {
-  const m = (s || "").match(/href='([^']+)'/) || (s || "").match(/href="([^"]+)"/);
-  return m ? m[1] : "";
+  const m = (s || "").match(/href\s*=\s*'([^']+)'/i) || (s || "").match(/href\s*=\s*"([^"]+)"/i);
+  return m ? decodeEntities(m[1]).trim() : "";
+}
+
+function safeUrl(u) {
+  return /^https?:\/\//i.test(u || "") ? u : "";
+}
+
+const MONTHS = { jan:0,feb:1,mar:2,apr:3,may:4,jun:5,jul:6,aug:7,sep:8,oct:9,nov:10,dec:11 };
+
+// "Fri: Dec 5 (5pm) to Sun: Dec 7 (11pm)"  ->  end date "YYYY-MM-DD" or ""
+function parseEndDate(timeCell, startISO) {
+  const parts = timeCell.split(/\s+to\s+/i);
+  if (parts.length < 2) return "";
+  const m = parts[1].match(/([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})/);
+  if (!m) return "";
+  const mon = MONTHS[m[1].toLowerCase()];
+  if (mon === undefined) return "";
+  const [sy, sm, sd] = startISO.split("-").map(Number);
+  let year = sy;
+  if (mon < sm - 1 || (mon === sm - 1 && +m[2] < sd)) year += 1;
+  const iso = year + "-" + String(mon + 1).padStart(2, "0") + "-" + String(+m[2]).padStart(2, "0");
+  return iso > startISO ? iso : "";
+}
+
+const PRICE_RE = /^(\$|free|tba|sold|donation|pwyc|cover|rsvp|\d+\s*\$|€|£|ticket)/i;
+const AGE_RE = /\b(\d{2}\+|all ages|a\/a|18|21)\b/i;
+
+function looksLikePriceCell(s) {
+  const t = s.trim();
+  if (!t) return false;
+  if (t.includes("|")) return true;
+  if (PRICE_RE.test(t)) return true;
+  return /^\d+\+$/.test(t);
+}
+
+function splitPriceAge(s) {
+  const i = s.indexOf("|");
+  if (i === -1) {
+    if (AGE_RE.test(s) && !/\$/.test(s) && !/free/i.test(s)) return { price: "", age: s.trim() };
+    return { price: s.trim(), age: "" };
+  }
+  return { price: s.slice(0, i).trim(), age: s.slice(i + 1).trim() };
 }
 
 function parseEvents(html, regionName) {
   const events = [];
-  const today = new Date(); today.setHours(0, 0, 0, 0);
-
-  // Each event row has <div class='shrink'>YYYY/MM/DD</div> as the date marker
-  // Row columns: 0=datetime, 1=title@venue, 2=genres, 3=price|age, 4=organizers, 5=links, 6=date
   const rowRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
-  let rowMatch;
+  let rm;
+  while ((rm = rowRe.exec(html)) !== null) {
+    const rowHTML = rm[1];
+    const dm = rowHTML.match(/<div[^>]*class\s*=\s*['"]shrink['"][^>]*>\s*(\d{4})\/(\d{2})\/(\d{2})\s*<\/div>/i);
+    if (!dm) continue;
+    const date = dm[1] + "-" + dm[2] + "-" + dm[3];
 
-  while ((rowMatch = rowRe.exec(html)) !== null) {
-    const rowHTML = rowMatch[1];
-
-    // Must have a shrink date div
-    const dateMatch = rowHTML.match(/<div[^>]*class=['"]shrink['"][^>]*>(\d{4}\/\d{2}\/\d{2})<\/div>/);
-    if (!dateMatch) continue;
-
-    const dateStr = dateMatch[1].replace(/\//g, "-");
-    const [yr, mo, dy] = dateStr.split("-").map(Number);
-
-    // Get all TD contents
     const tds = [];
     const tdRe = /<td[^>]*>([\s\S]*?)<\/td>/gi;
-    let tdMatch;
-    while ((tdMatch = tdRe.exec(rowHTML)) !== null) {
-      tds.push(tdMatch[1]);
-    }
-    if (tds.length < 4) continue;
+    let tm;
+    while ((tm = tdRe.exec(rowHTML)) !== null) tds.push(tm[1]);
+    if (tds.length < 3) continue;
 
-    // td[0]: time e.g. "Thu: May 21 <br/>(9pm-2am)"
-    const timeText = stripTags(tds[0]);
-    const timeMatch = timeText.match(/\(([^)]+)\)/);
-    const time = timeMatch ? timeMatch[1] : "";
+    // Cell 0: when
+    const when = text(tds[0].replace(/<div[^>]*class\s*=\s*['"]shrink['"][\s\S]*?<\/div>/i, ""));
+    const tmatch = when.match(/\(([^)]+)\)/);
+    const time = tmatch ? tmatch[1] : "";
+    const endDate = parseEndDate(when, date);
 
-    // td[1]: <a href='URL'>Title</a> @ Venue (City)
-    const cell1 = tds[1];
-    const url = firstHref(cell1);
-    const raw1 = stripTags(cell1);
-    const atIdx = raw1.indexOf(" @ ");
-    const title = atIdx > -1 ? raw1.substring(0, atIdx).trim() : raw1.trim();
-    const venueRaw = atIdx > -1 ? raw1.substring(atIdx + 3).trim() : "";
-
-    // td[2]: genres OR price (depends on row type)
-    // td[3]: price|age OR organizers
-    // We detect which by checking if td[2] contains a $ or "free"
-    let venue = venueRaw;
-    let tags = "";
-    let price = "";
-    let age = "";
-
-    const td2 = stripTags(tds[2] || "");
-    const td3 = stripTags(tds[3] || "");
-
-    const isPricelike = (s) => /^\$|^free|^tba|^sold/i.test(s.trim());
-
-    if (isPricelike(td2)) {
-      // td2 = price, td3 = organizers — genres were in venue field, split them out
-      // Venue ends at last closing paren e.g. "Venue Name (City) genre, genre"
-      const parenEnd = venueRaw.lastIndexOf(")");
-      if (parenEnd > -1 && parenEnd < venueRaw.length - 1) {
-        venue = venueRaw.substring(0, parenEnd + 1).trim();
-        tags = venueRaw.substring(parenEnd + 1).trim().replace(/^[,\s]+/, "");
-      }
-      const pipeIdx = td2.indexOf("|");
-      price = pipeIdx > -1 ? td2.substring(0, pipeIdx).trim() : td2.trim();
-      age = pipeIdx > -1 ? td2.substring(pipeIdx + 1).trim() : "";
-    } else {
-      // td2 = genres, td3 = price|age (normal layout)
-      tags = td2;
-      const pipeIdx = td3.indexOf("|");
-      price = pipeIdx > -1 ? td3.substring(0, pipeIdx).trim() : td3.trim();
-      age = pipeIdx > -1 ? td3.substring(pipeIdx + 1).trim() : "";
-    }
-
-    // alt link from td[5] if no primary url
-    const altUrl = tds[5] ? firstHref(tds[5]) : "";
-    const finalUrl = url || altUrl || "";
-
+    // Cell 1: <a href>Title</a> @ Venue (City)
+    const url = safeUrl(firstHref(tds[1]));
+    const raw1 = text(tds[1]);
+    const at = raw1.indexOf(" @ ");
+    const title = (at > -1 ? raw1.slice(0, at) : raw1).trim();
+    let venue = at > -1 ? raw1.slice(at + 3).trim() : "";
     if (!title || title.length < 2) continue;
 
-    events.push({ title, venue, tags, price, age, time, date: dateStr, region: regionName, url: finalUrl });
-  }
+    // Remaining cells: find the price|age cell, genres sit just before it
+    const rest = tds.slice(2).map(text);
+    let priceIdx = rest.findIndex(looksLikePriceCell);
+    let tags = "", price = "", age = "", organizers = "";
+    if (priceIdx === -1) {
+      tags = rest[0] || "";
+      organizers = rest[2] || "";
+    } else {
+      ({ price, age } = splitPriceAge(rest[priceIdx]));
+      if (priceIdx >= 1) tags = rest.slice(0, priceIdx).join(", ");
+      organizers = rest[priceIdx + 1] || "";
+    }
+    // Genres sometimes trail the venue "Venue (City) house, techno"
+    if (!tags) {
+      const p = venue.lastIndexOf(")");
+      if (p > -1 && p < venue.length - 1) {
+        tags = venue.slice(p + 1).trim().replace(/^[,\s]+/, "");
+        venue = venue.slice(0, p + 1).trim();
+      }
+    }
+    // Pull the city out of "Venue (City)"
+    let city = "";
+    const cm = venue.match(/\(([^()]+)\)\s*$/);
+    if (cm) { city = cm[1].trim(); }
 
+    // Ticket link: main link, else any link in the links cell
+    let link = url;
+    if (!link) {
+      for (let i = 2; i < tds.length && !link; i++) link = safeUrl(firstHref(tds[i]));
+    }
+
+    events.push({
+      title, venue, city, tags, price, age, organizers,
+      time, when, date, endDate,
+      region: regionName, url: link,
+    });
+  }
   return events;
 }
 
-let cache = { data: null, fetchedAt: 0 };
-const CACHE_TTL = 6 * 60 * 60 * 1000;
+let cache = { data: null, regions: null, fetchedAt: 0 };
+let inflight = null;
+const CACHE_TTL = 60 * 60 * 1000; // 1 hour in memory; edge cache handles the rest
 
-async function getAllEvents(forceRefresh) {
-  const now = Date.now();
-  if (!forceRefresh && cache.data && now - cache.fetchedAt < CACHE_TTL) {
-    return cache.data;
-  }
-  const allEvents = [];
-  for (const region of REGIONS) {
-    try {
-      const html = await fetchHTML(region.url);
-      const events = parseEvents(html, region.name);
-      console.log(`${region.name}: ${events.length}`);
-      allEvents.push(...events);
-    } catch (err) {
-      console.error(`Failed ${region.name}:`, err.message);
+async function scrapeAll() {
+  const results = await Promise.all(
+    REGIONS.map(async (r) => {
+      try {
+        const html = await fetchHTML(r.url);
+        const events = parseEvents(html, r.name);
+        return { name: r.name, events, ok: true };
+      } catch (err) {
+        console.error("Failed " + r.name + ": " + err.message);
+        return { name: r.name, events: [], ok: false, error: err.message };
+      }
+    })
+  );
+  // If a region failed this time, keep its previous events instead of dropping them
+  const prev = cache.data || [];
+  const all = [];
+  const summary = {};
+  for (const r of results) {
+    let evs = r.events;
+    if (!r.ok || evs.length === 0) {
+      const old = prev.filter((e) => e.region === r.name);
+      if (old.length) evs = old;
     }
+    summary[r.name] = { count: evs.length, ok: r.ok };
+    all.push(...evs);
   }
-  cache = { data: allEvents, fetchedAt: now };
-  return allEvents;
+  return { all, summary };
+}
+
+async function getAllEvents(force) {
+  const now = Date.now();
+  if (!force && cache.data && now - cache.fetchedAt < CACHE_TTL) return cache;
+  if (!inflight) {
+    inflight = scrapeAll()
+      .then(({ all, summary }) => {
+        if (all.length) cache = { data: all, regions: summary, fetchedAt: Date.now() };
+        return cache;
+      })
+      .finally(() => { inflight = null; });
+  }
+  return inflight;
 }
 
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Content-Type", "application/json");
-  const forceRefresh = req.query && req.query.refresh === "1";
+  const q = req.query || {};
+
+  // Debug: raw first rows of one region -> /api/events?debug=BayArea
+  if (q.debug) {
+    try {
+      const reg = REGIONS.find((r) => r.url.includes("_" + q.debug + ".php")) || REGIONS[0];
+      const html = await fetchHTML(reg.url);
+      const rows = (html.match(/<tr[^>]*>[\s\S]*?<\/tr>/gi) || []).filter((r) => /class\s*=\s*['"]shrink/.test(r));
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(200).json({ region: reg.name, rows: rows.length, sample: rows.slice(0, 4), parsed: parseEvents(rows.slice(0, 4).join(""), reg.name) });
+    } catch (e) {
+      return res.status(500).json({ error: e.message });
+    }
+  }
+
   try {
-    const events = await getAllEvents(forceRefresh);
+    const c = await getAllEvents(q.refresh === "1");
+    if (!c.data) throw new Error("No data available");
+    if (q.refresh === "1") res.setHeader("Cache-Control", "no-store");
+    else res.setHeader("Cache-Control", "public, s-maxage=3600, stale-while-revalidate=86400");
     res.status(200).json({
       ok: true,
-      fetchedAt: new Date(cache.fetchedAt).toISOString(),
-      count: events.length,
-      events,
+      fetchedAt: new Date(c.fetchedAt).toISOString(),
+      count: c.data.length,
+      regions: c.regions,
+      events: c.data,
     });
   } catch (err) {
+    res.setHeader("Cache-Control", "no-store");
     res.status(500).json({ ok: false, error: err.message });
   }
 };
+
+module.exports.parseEvents = parseEvents;
